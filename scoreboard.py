@@ -31,7 +31,31 @@ HORIZONS = {
     "1 week":    {"tdays": 5, "wait_cal": 10},
     "2 weeks":   {"tdays": 10, "wait_cal": 17},
     "1 month":   {"tdays": 21, "wait_cal": 33},
+    # Cycle horizons: exit is the ACTUAL next lunar event, found via ephem
+    "to next new moon":  {"cycle_target": "new", "wait_cal": 22},
+    "to next full moon": {"cycle_target": "full", "wait_cal": 22},
+    "full cycle":        {"cycle_target": "same", "wait_cal": 37},
 }
+
+
+def _cycle_exit_date(event_date_iso, phase, target):
+    """The real exit date for a cycle pattern: next new/full moon, or the
+    same phase next lunation, computed with ephem from the event date."""
+    import ephem
+    from datetime import datetime as _dt, timezone as _tz
+    start = ephem.Date(_dt.fromisoformat(event_date_iso)) + 1  # day after event
+    if target == "new":
+        func = ephem.next_new_moon
+    elif target == "full":
+        func = ephem.next_full_moon
+    else:
+        func_map = {"New Moon": ephem.next_new_moon,
+                    "Full Moon": ephem.next_full_moon,
+                    "First Quarter": ephem.next_first_quarter_moon,
+                    "Last Quarter": ephem.next_last_quarter_moon}
+        func = func_map.get(phase, ephem.next_new_moon)
+    d = ephem.Date(func(start)).datetime().replace(tzinfo=_tz.utc)
+    return d.date()
 
 _NAME_TO_TICKER = {cfg["name"]: cfg["ticker"] for cfg in md.ASSETS.values()}
 
@@ -113,6 +137,33 @@ def _realized_return(ticker, event_date, tdays):
             "entry_date": entry_ts.strftime("%b %d")}
 
 
+def _realized_between(ticker, start_iso, end_iso):
+    """Entry = close of first trading day on/after start; exit = close of
+    first trading day on/after end. Returns same dict as _realized_return,
+    or None if the exit day hasn't completed yet."""
+    cfg_start = None
+    for c in md.ASSETS.values():
+        if c["ticker"] == ticker:
+            cfg_start = c["start"]
+            break
+    if cfg_start is None:
+        return None
+    prices = md._download_prices(ticker, cfg_start)
+    if prices is None:
+        return None
+    t1 = md._find_trading_day_on_or_after(prices, date.fromisoformat(start_iso))
+    t2 = md._find_trading_day_on_or_after(prices, date.fromisoformat(end_iso))
+    if t1 is None or t2 is None or t1 >= t2:
+        return None
+    p0 = float(prices.loc[t1]["Close"])
+    p1 = float(prices.loc[t2]["Close"])
+    if p0 <= 0:
+        return None
+    return {"pct": round((p1 / p0 - 1) * 100, 2),
+            "entry_price": round(p0, 4), "exit_price": round(p1, 4),
+            "entry_date": t1.strftime("%b %d")}
+
+
 def grade_pending():
     """Grade every pending pattern whose waiting period has elapsed."""
     entries = _load()
@@ -130,7 +181,12 @@ def grade_pending():
         ticker = _NAME_TO_TICKER.get(e["asset"])
         if ticker is None:
             continue
-        result = _realized_return(ticker, e["event_date"], h["tdays"])
+        if "cycle_target" in h:
+            exit_iso = _cycle_exit_date(e["event_date"], e["phase"],
+                                        h["cycle_target"]).isoformat()
+            result = _realized_between(ticker, e["event_date"], exit_iso)
+        else:
+            result = _realized_return(ticker, e["event_date"], h["tdays"])
         if result is None:
             continue
         realized = result["pct"]

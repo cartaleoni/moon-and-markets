@@ -119,7 +119,9 @@ fake_stats = {
       "1 month": W(0.74, 0.71, 0.03, 0.2, False, 61, 930, 21.0, "Oct 1974", -26.8, "Oct 1987")},
     "path_2w": {"avg_best": 1.4, "avg_worst": -1.3, "n": 934},
     "setup": {"current_setup": 1.2, "setup_dir": "up", "fwd_avg": 0.12, "fwd_win": 56, "n": 512},
-    "recent": {"k": 10, "up": 7, "avg": 0.6}},
+    "recent": {"k": 10, "up": 7, "avg": 0.6},
+    "cycle": {"half": dict(W(0.34, 0.41, -0.07, -0.4, False, 56, 930), label="to next new moon", avg_runup=1.9, avg_drawdown=-1.6),
+              "full": dict(W(0.71, 0.79, -0.08, -0.3, False, 58, 928), label="full cycle", avg_runup=2.8, avg_drawdown=-2.4)}},
   "btc": {"name": "Bitcoin", "start_year": 2014,
     "last_close": 67432.10, "last_close_date": "Jul 21",
     "day_of": W(0.31, 0.18, 0.13, 0.5, False, 51, 140),
@@ -131,7 +133,9 @@ fake_stats = {
       "1 month": W(5.8, 4.6, 1.2, 0.5, False, 59, 136, 98.0, "Dec 2017", -49.0, "Nov 2018")},
     "path_2w": {"avg_best": 5.2, "avg_worst": -4.8, "n": 138},
     "setup": {"current_setup": -3.4, "setup_dir": "down", "fwd_avg": 2.1, "fwd_win": 60, "n": 64},
-    "recent": {"k": 10, "up": 6, "avg": 1.9}},
+    "recent": {"k": 10, "up": 6, "avg": 1.9},
+    "cycle": {"half": dict(W(2.4, 1.9, 0.5, 0.4, False, 55, 138), label="to next new moon", avg_runup=6.1, avg_drawdown=-5.0),
+              "full": dict(W(4.2, 3.9, 0.3, 0.2, False, 56, 136), label="full cycle", avg_runup=9.3, avg_drawdown=-7.2)}},
  },
  "movers": [["Ethereum", 3.6, 1.08], ["Bitcoin", 2.9, 1.12], ["Nasdaq", 0.95, 1.02],
             ["Gold", 0.8, 0.98], ["S&P 500", 0.66, 1.02], ["Dollar Index", 0.32, 0.95]],
@@ -159,21 +163,27 @@ event = {"phase": "Full Moon", "datetime_utc": datetime(2026, 3, 3, 11, 38, tzin
 post = mg.generate_post(event)
 check("post generated", post is not None)
 check("post under Telegram 4096 limit", post is not None and len(post) < 4096, f"len={len(post) if post else 0}")
-check("bottom line present", "Bottom line:" in post)
-check("strongest pattern explicit", "Strongest historical pattern" in post)
-check("setup lines present", "into this full moon" in post)
-check("history verdicts present", "What history says" in post)
-check("expected range present", "Expected 1-week range" in post)
+check("top pattern section", "Top historical pattern" in post)
+check("trade line explicit", "<b>Trade:</b>" in post)
+check("setup section present", "Setup</b>" in post)
+check("history check present", "History check" in post)
+check("typical week present", "Typical week after" in post)
 check("recency line present", "Last 10 full moons" in post)
-check("risk map present", "Risk map" in post and "worst" in post)
-check("multiple-comparisons caveat", "chance alone" in post)
-check("honest labels present", "noise" in post and "notable" in post)
-check("EV readout present", "historically" in post and "/trade" in post)
-check("random-day yardstick present", "random days averaged" in post)
+check("risk present", "2-week risk" in post and "worst" in post)
+check("multiple-comparisons caveat", "luck alone" in post)
+check("plain-english verdicts", "chance" in post)
+check("cycle trades section", "Cycle trades" in post)
+check("cycle ride/drawdown shown", "avg ride" in post and "drawdown" in post)
+check("cycle header shows next events", "new moon" in post.lower() and "full moon" in post.lower())
+check("EV readout present", "Hist. EV" in post and "/trade" in post)
+check("random-day yardstick present", "on random days" in post)
 check("R:R present in top pattern", "R:R" in post)
 check("not-a-forecast wording", "not a forecast" in post)
-check("trade reference line present", "Trade reference: pattern entry" in post)
-check("reference uses last close", "last close" in post)
+check("trade card enter line", "Enter:" in post)
+check("trade card exit line", "Exit:" in post)
+check("explicit direction caps", ("LONG" in post) or ("SHORT" in post))
+check("reference uses last close", "Last close" in post)
+check("also-screened windows explicit", "[phase-day close" in post or "[prior close" in post)
 check("phase emoji in title", post.startswith("\U0001F311") or post[0] in "\U0001F311\U0001F315\U0001F313\U0001F317")
 check("disclaimer present", "Not financial advice" in post)
 

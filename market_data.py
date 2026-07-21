@@ -25,7 +25,7 @@ from datetime import datetime, date, timedelta, timezone
 CACHE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_FILE = os.path.join(CACHE_DIR, "market_data_cache.json")
 CACHE_MAX_AGE_HOURS = 24
-CACHE_VERSION = 6  # bump this when the stats structure changes; old caches are discarded
+CACHE_VERSION = 7  # bump this when the stats structure changes; old caches are discarded
 
 # ── Assets ───────────────────────────────────────────────────────────────
 # All tickers are real Yahoo Finance symbols.
@@ -594,6 +594,66 @@ def _recent_stats(prices_df, phase_dates, horizon=5, k=10):
             "avg": round(_mean(last), 2)}
 
 
+# Which primary phase ends each phase's half-cycle window
+CYCLE_TARGET = {
+    "Full Moon": ("New Moon", "to next new moon"),
+    "New Moon": ("Full Moon", "to next full moon"),
+    "First Quarter": ("Full Moon", "to next full moon"),
+    "Last Quarter": ("New Moon", "to next new moon"),
+}
+
+
+def get_next_primary_events(dt_utc):
+    """Next new moon and full moon after dt_utc, as (name, date) sorted by date."""
+    now = ephem.Date(dt_utc.replace(tzinfo=None))
+    out = []
+    for func, name in [(ephem.next_new_moon, "new moon"),
+                       (ephem.next_full_moon, "full moon")]:
+        d = ephem.Date(func(now)).datetime().replace(tzinfo=timezone.utc)
+        out.append((name, d.date()))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def _cycle_window_stats(prices_df, phase_dates, target_dates, baseline_tdays):
+    """
+    Event-to-event window: close(first td >= phase date) -> close(first td >=
+    next target date). Returns the _window_stats core (vs a rolling
+    baseline_tdays baseline) PLUS avg max run-up and avg max drawdown inside
+    the window — the ride a holder actually sits through.
+    """
+    import bisect
+    closes = prices_df["Close"]
+    tsorted = sorted(target_dates)
+    rets, runups, drawdowns = [], [], []
+    for d in phase_dates:
+        i = bisect.bisect_right(tsorted, d)
+        if i >= len(tsorted):
+            continue
+        t1 = _find_trading_day_on_or_after(prices_df, d)
+        t2 = _find_trading_day_on_or_after(prices_df, tsorted[i])
+        if t1 is None or t2 is None or t1 >= t2:
+            continue
+        i1 = prices_df.index.get_loc(t1)
+        i2 = prices_df.index.get_loc(t2)
+        p0 = float(closes.iloc[i1])
+        if p0 <= 0:
+            continue
+        window = closes.iloc[i1 + 1: i2 + 1]
+        if len(window) == 0:
+            continue
+        cum = (window / p0 - 1) * 100
+        rets.append(float(cum.iloc[-1]))
+        runups.append(float(cum.max()))
+        drawdowns.append(float(cum.min()))
+    baseline = [float(x) for x in
+                (closes.pct_change(baseline_tdays).dropna() * 100)]
+    stats = _window_stats(rets, baseline)
+    stats["avg_runup"] = round(_mean(runups), 1) if runups else 0.0
+    stats["avg_drawdown"] = round(_mean(drawdowns), 1) if drawdowns else 0.0
+    return stats
+
+
 def _build_playbook(forward_all, min_n=30, top_k=3, min_edge=0.10):
     """
     Rank every asset x horizon combo by statistical strength (|t|), the only
@@ -718,6 +778,18 @@ def compute_phase_stats(phase_name):
             fwd[label] = _forward_stats(prices, asset_dates, horizon)
         assets_out[key]["forward"] = fwd
 
+        # Cycle windows: phase -> next primary event (~half cycle), and
+        # phase -> same phase next lunation (full cycle, ~29.5 days)
+        target_phase, half_label = CYCLE_TARGET[phase_name]
+        target_all = _get_all_phase_dates(target_phase, 1950, now.year + 1)
+        t_dates = [d for d in target_all if d.year >= start_year]
+        half = _cycle_window_stats(prices, asset_dates, t_dates, baseline_tdays=10)
+        half["label"] = half_label
+        full = _cycle_window_stats(prices, asset_dates, asset_dates,
+                                   baseline_tdays=21)
+        full["label"] = "full cycle"
+        assets_out[key]["cycle"] = {"half": half, "full": full}
+
         # Typical path + current-setup conditioning for the headline assets
         if key in ("sp500", "btc"):
             assets_out[key]["path_2w"] = _path_stats(prices, asset_dates, horizon=10)
@@ -735,6 +807,10 @@ def compute_phase_stats(phase_name):
         combos = dict(a["forward"])
         combos["day of"] = a["day_of"]
         combos["day after"] = a["day_after"]
+        cyc = a.get("cycle", {})
+        if cyc:
+            combos[cyc["half"]["label"]] = cyc["half"]
+            combos["full cycle"] = cyc["full"]
         forward_all[a["name"]] = combos
     playbook, playbook_scanned = _build_playbook(forward_all)
 

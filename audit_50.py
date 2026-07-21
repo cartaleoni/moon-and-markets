@@ -125,18 +125,18 @@ def audit_text(msg_id, post, event):
     check(msg_id, "handle present", "@moonandmarkets" in post)
     check(msg_id, "no leading-zero dates", not re.search(r"[A-Z][a-z]+ 0\d", post))
     check(msg_id, "EST/EDT label present", (" EST" in post) or (" EDT" in post))
-    check(msg_id, "bottom line section", "Bottom line:" in post)
-    check(msg_id, "history verdict section", "What history says" in post)
-    if "Strongest historical pattern" in post:
-        check(msg_id, "top pattern has EV readout", "/trade" in post and "random days averaged" in post)
+    check(msg_id, "top pattern section", "Top historical pattern" in post)
+    check(msg_id, "history check section", "History check" in post)
+    check(msg_id, "cycle trades section", "Cycle trades" in post)
+    if "<b>Trade:</b>" in post:
+        check(msg_id, "top pattern has EV readout", "/trade" in post and "on random days" in post)
         check(msg_id, "historical framing explicit", "not a forecast" in post)
-        check(msg_id, "trade reference with entry rule", "pattern entry" in post and "last close" in post)
-    # honesty: every pattern line (bottom-line or screened) must carry a label
+        check(msg_id, "trade card with explicit enter/exit", "Enter:" in post and "Exit:" in post and "Last close" in post)
+    # honesty: every pattern line must carry a plain-english verdict
     for line in post.split("\n"):
-        if ("Strongest historical pattern" in line) or re.match(r"^\d\. (Long|Fade)", line):
-            check(msg_id, "pattern line labeled",
-                  ("noise" in line) or ("notable" in line) or ("bars for" in line),
-                  line[:70])
+        if line.startswith("\u2022 Long ") or line.startswith("\u2022 Fade") \
+                or "verdict:" in line:
+            check(msg_id, "pattern line has chance verdict", "chance" in line, line[:70])
 
 
 def audit_data(msg_id, stats):
@@ -176,6 +176,13 @@ def audit_data(msg_id, stats):
         if su:
             check(msg_id, f"{key} setup n>=20", su["n"] >= 20)
         check(msg_id, f"{key} last_close positive", a.get("last_close", 0) > 0)
+        cyc = a.get("cycle")
+        if cyc:
+            for wname in ("half", "full"):
+                w = cyc[wname]
+                check(msg_id, f"{key} cycle {wname} runup>=drawdown",
+                      w["avg_runup"] >= w["avg_drawdown"])
+                check(msg_id, f"{key} cycle {wname} n>50", w["count"] > 50)
     for c in stats.get("playbook", []):
         check(msg_id, "playbook direction matches edge sign",
               (c["edge"] > 0) == (c["direction"] == "Long"))

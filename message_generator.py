@@ -76,33 +76,85 @@ def _fmt_price(p):
     return f"{p:.4f}"
 
 
-def _trade_reference_line(c, e, asset_info, phase_date_str):
+# Explicit entry/exit windows. ALL historical stats are close-to-close, so
+# the answer to "what time do I enter?" is always: at the daily close.
+WINDOW_SPECS = {
+    "day of":    {"enter": "the close of the trading day BEFORE the phase day",
+                  "exit": "the phase-day close (a one-session hold)",
+                  "short_win": "prior close → phase-day close"},
+    "day after": {"enter": "the phase-day close",
+                  "exit": "the next trading day's close",
+                  "short_win": "phase-day close → next close"},
+    "1 week":    {"enter": "the phase-day close",
+                  "exit": "the close 5 trading days later",
+                  "short_win": "phase-day close → +5 trading days"},
+    "2 weeks":   {"enter": "the phase-day close",
+                  "exit": "the close 10 trading days later",
+                  "short_win": "phase-day close → +10 trading days"},
+    "1 month":   {"enter": "the phase-day close",
+                  "exit": "the close 21 trading days later",
+                  "short_win": "phase-day close → +21 trading days"},
+    "to next new moon":  {"enter": "the phase-day close",
+                          "exit": "the first close on/after the next NEW moon (~2 weeks)",
+                          "short_win": "phase close → next new moon"},
+    "to next full moon": {"enter": "the phase-day close",
+                          "exit": "the first close on/after the next FULL moon (~2 weeks)",
+                          "short_win": "phase close → next full moon"},
+    "full cycle":        {"enter": "the phase-day close",
+                          "exit": "the first close on/after the SAME phase next cycle (~29.5 days)",
+                          "short_win": "phase close → same phase next cycle"},
+}
+
+
+def _window_text(horizon):
+    return WINDOW_SPECS.get(horizon, {}).get(
+        "short_win", horizon)
+
+
+def _trade_card(c, e, asset_info, dt_utc, phase):
     """
-    Concrete reference levels for the top pattern. Mathematically consistent
-    with the historical stats: the pattern's TRUE entry is the phase-day
-    close (that is exactly how every historical sample was measured), which
-    doesn't exist yet at posting time — so we anchor indicative levels to the
-    last close and say so explicitly.
-      favorable level = last_close moved by history's avg winner
-      adverse level   = last_close moved by history's avg loser
-    (direction-aware: for a short, the favorable level is BELOW last close)
+    Bulleted, explicit spec of the top historical pattern. Plain English:
+    every entry/exit is a daily close, direction in caps, price levels shown.
     """
     last = asset_info.get("last_close")
     if last is None or e["avg_win"] is None or e["avg_loss"] is None:
-        return None
+        return []
+    spec = WINDOW_SPECS.get(c["horizon"])
+    if spec is None:
+        return []
     is_long = (c["direction"] == "Long")
+    direction = "LONG" if is_long else "SHORT (fade)"
     fav_pct = e["avg_win"] if is_long else -e["avg_win"]
     adv_pct = e["avg_loss"] if is_long else -e["avg_loss"]
     fav_level = last * (1 + fav_pct / 100)
     adv_level = last * (1 + adv_pct / 100)
-    return (
-        f"- Trade reference: pattern entry = {_esc(c['asset'])} close on "
-        f"{phase_date_str} (last close {_fmt_price(last)}, "
-        f"{asset_info.get('last_close_date', '')}). From that entry, history's "
-        f"avg winner exited near {_fmt_price(fav_level)} ({fav_pct:+.2f}%), "
-        f"avg loser near {_fmt_price(adv_level)} ({adv_pct:+.2f}%), "
-        f"over {c['horizon']}."
-    )
+
+    eastern_dt, _ = _utc_to_eastern(dt_utc)
+    is_crypto = c["asset"] in ("Bitcoin", "Ethereum")
+    if is_crypto:
+        day_txt = (f"{eastern_dt.strftime('%a')}, "
+                   f"{eastern_dt.strftime('%B')} {eastern_dt.day} (daily close, UTC)")
+    elif eastern_dt.weekday() >= 5:
+        day_txt = (f"the first trading day after {eastern_dt.strftime('%B')} "
+                   f"{eastern_dt.day} (phase falls on a weekend)")
+    else:
+        day_txt = f"{eastern_dt.strftime('%a')}, {eastern_dt.strftime('%B')} {eastern_dt.day}"
+
+    card = []
+    card.append(f"• <b>Trade:</b> {direction} {_esc(c['asset'])}")
+    card.append(f"• <b>Enter:</b> {spec['enter']} — phase day: {day_txt}. "
+                f"Last close {_fmt_price(last)} "
+                f"({asset_info.get('last_close_date', '')})")
+    card.append(f"• <b>Exit:</b> {spec['exit']}")
+    card.append(f"• <b>History</b> (n={c['n']}): {e['win_pct']:.0f}% won avg "
+                f"{e['avg_win']:+.2f}% · {100 - e['win_pct']:.0f}% lost avg "
+                f"{e['avg_loss']:+.2f}%")
+    card.append(f"• <b>Hist. EV:</b> {e['ev']:+.2f}%/trade vs "
+                f"{e['baseline_ev']:+.2f}% on random days"
+                + (f" · R:R {e['rr']}" if e["rr"] is not None else ""))
+    card.append(f"• <b>Levels:</b> avg winner ≈ {_fmt_price(fav_level)} · "
+                f"avg loser ≈ {_fmt_price(adv_level)}")
+    return card
 
 
 def _min_material_edge(horizon_label):
@@ -113,6 +165,10 @@ def _min_material_edge(horizon_label):
     after costs, so it is NEVER labeled 'notable' regardless of t-stat.
     """
     label = (horizon_label or "").lower()
+    if "full cycle" in label:
+        return 1.50
+    if label.startswith("to next"):
+        return 1.00
     if "day" in label:      # day-of / day-after
         return 0.50
     if "1 week" in label:
@@ -252,60 +308,59 @@ def generate_post(event):
         "Last Quarter": "The cycle winds down toward the next new moon.",
     }
 
-    lines = []
+    out = []
 
     # ── Title + hook ──────────────────────────────────────────────────
     emoji = PHASE_EMOJI.get(phase, "")
-    lines.append(f"{emoji} {phase.upper()} — {date_str} @ {time_str}".strip())
+    out.append(f"{emoji} {phase.upper()} — {date_str} @ {time_str}".strip())
     hook = PHASE_HOOK.get(phase)
     if hook:
-        lines.append(hook)
-    lines.append("")
+        out.append(hook)
+    out.append("")
 
-    # ── 1. Bottom line: strongest pattern + current setups ───────────
-    lines.append("<b>Bottom line:</b>")
+    # ── 📌 Top historical pattern (trade card) ────────────────────────
     pb = stats.get("playbook", [])
     if pb:
         c = pb[0]
-        tag = ("statistically notable"
-               if _is_notable(c["edge"], c["horizon"], c["significant"])
-               else "within noise")
-        ev_str, e = _ev_line(c, full=True)
-        h = c["horizon"] if c["horizon"].startswith("day") else c["horizon"] + " after"
-        lines.append(
-            f"- Strongest historical pattern: {c['direction']} {_esc(c['asset'])}, "
-            f"{h} — {ev_str} (n={c['n']}) — {tag}. Past stats, not a forecast."
-        )
-        if e["short_trap"]:
-            lines.append(
-                "- Caution: this short pattern only says the window is weaker "
-                "than normal — actually shorting it lost money on average "
-                "(and real shorts also pay borrow/funding costs)."
-            )
+        notable = _is_notable(c["edge"], c["horizon"], c["significant"])
+        verdict = "beats chance" if notable else "likely chance"
+        out.append(f"\U0001F4CC <b>Top historical pattern</b> — verdict: {verdict}")
+        _, e = _ev_line(c, full=True)
         name_to_asset = {a["name"]: a for a in stats["assets"].values()}
-        ref = _trade_reference_line(c, e, name_to_asset.get(c["asset"], {}),
-                                    date_str)
-        if ref:
-            lines.append(ref)
+        card = _trade_card(c, e, name_to_asset.get(c["asset"], {}), dt_utc, phase)
+        if card:
+            out.extend(card)
+        else:
+            out.append(f"• {c['direction']} {_esc(c['asset'])} "
+                       f"[{_window_text(c['horizon'])}]: {c['avg']:+.2f}% avg vs "
+                       f"{c['baseline']:+.2f}% typical (n={c['n']})")
+        if e["short_trap"]:
+            out.append("• ⚠️ Caution: this short only says the window is weaker "
+                       "than normal — actually shorting it lost money on average.")
+        out.append("Past stats, not a forecast.")
     else:
-        lines.append(
-            "- No historical pattern cleared our statistical and size bars for "
-            "this phase. That is the honest answer — trade the macro calendar instead."
-        )
+        out.append("\U0001F4CC <b>Top historical pattern:</b> none — nothing beat "
+                   "chance this phase. Trade the macro calendar instead.")
+    out.append("")
+
+    # ── 📈 Setup ──────────────────────────────────────────────────────
+    setup_lines = []
     for key in ("sp500", "btc"):
         a = stats["assets"].get(key)
         if not a or not a.get("setup"):
             continue
         s = a["setup"]
-        lines.append(
-            f"- {_esc(a['name'])} is {s['current_setup']:+.1f}% into this "
-            f"{phase_lower} (as of last close); similar {s['setup_dir']}-weeks "
-            f"resolved {s['fwd_avg']:+.2f}% avg over the next week "
-            f"({s['fwd_win']:.0f}% up, n={s['n']})"
+        setup_lines.append(
+            f"• <b>{_esc(a['name'])}</b>: {s['current_setup']:+.1f}% this past week "
+            f"→ after similar weeks, the week following the {phase_lower} averaged "
+            f"{s['fwd_avg']:+.2f}% ({s['fwd_win']:.0f}% up, {s['n']} cases)"
         )
-    lines.append("")
+    if setup_lines:
+        out.append("\U0001F4C8 <b>Setup</b> (as of last close)")
+        out.extend(setup_lines)
+        out.append("")
 
-    # ── 1b. Scoreboard: grade previously posted patterns ─────────────
+    # ── 🏆 Scoreboard ─────────────────────────────────────────────────
     try:
         import scoreboard
         sb_lines = scoreboard.scoreboard_lines()
@@ -313,43 +368,39 @@ def generate_post(event):
         print(f"  (scoreboard unavailable: {exc})")
         sb_lines = []
     if sb_lines:
-        lines.append("<b>Scoreboard:</b>")
-        lines.extend(sb_lines)
-        lines.append("")
+        out.append("\U0001F3C6 <b>Scoreboard</b>")
+        for l in sb_lines:
+            out.append(f"• {l}")
+        out.append("")
 
-    # ── 2. Compressed verdicts: only rows that passed a test ─────────
-    lines.append(f"<b>What history says after {phase_lower}s:</b>")
+    # ── 🔍 History check: ONLY what beats chance gets a line ──────────
+    out.append(f"\U0001F50D <b>History check</b> — what beats chance after {phase_lower}s")
     for key in ("sp500", "btc"):
         a = stats["assets"].get(key)
         if not a:
             continue
-        meaningful = []
-        combos = [("day of", a["day_of"])] + list(a["forward"].items())
+        combos = [("day of", a["day_of"]), ("day after", a["day_after"])] \
+            + list(a["forward"].items())
+        winners = []
         for label, s in combos:
-            if s["count"] > 0 and _edge_label(s, label) not in ("no edge", "no data"):
-                if abs(s["edge"]) >= 0.10:
-                    notable = _is_notable(s, label, s["significant"])
-                    tag = ("notable" if notable else "noise-level")
-                    meaningful.append(
-                        f"{label} {s['avg_return']:+.2f}% vs "
-                        f"{s['baseline_avg']:+.2f}% typical ({s['pct_positive']:.0f}% "
-                        f"up) [{tag}]"
-                    )
+            if s["count"] >= 30 and _is_notable(s, label, s["significant"]):
+                winners.append(
+                    f"{label}: {s['avg_return']:+.2f}% vs {s['baseline_avg']:+.2f}% "
+                    f"typical ({s['pct_positive']:.0f}% up) — beats chance"
+                )
         name = _esc(a["name"])
         n_ev = a["day_of"]["count"]
-        if meaningful:
-            lines.append(f"{name} ({n_ev} events since {a['start_year']}): "
-                         + "; ".join(meaningful))
+        if winners:
+            for w in winners:
+                out.append(f"• <b>{name}</b> ({n_ev} events), {w}")
         else:
-            lines.append(
-                f"{name} ({n_ev} events since {a['start_year']}): nothing "
-                f"meaningful at any horizon — day-of through 1 month all look "
-                f"like a normal week."
-            )
-    lines.append("")
+            out.append(f"• <b>{name}</b> ({n_ev} events): nothing beats chance "
+                       f"at any horizon.")
+    out.append("")
 
-    # ── 3. Expected ranges + recency ─────────────────────────────────
-    range_bits, recent_bits = [], []
+    # ── 📊 What to expect ─────────────────────────────────────────────
+    expect = []
+    range_bits, recent_bits, risk_bits = [], [], []
     for key in ("sp500", "btc"):
         a = stats["assets"].get(key)
         if not a:
@@ -359,68 +410,85 @@ def generate_post(event):
             range_bits.append(f"{_esc(a['name'])} ±{f1['median_abs']}%")
         r = a.get("recent")
         if r:
-            recent_bits.append(
-                f"{_esc(a['name'])} up {r['up']}/{r['k']} (avg {r['avg']:+.1f}%)")
-    if range_bits:
-        lines.append("Expected 1-week range (median move after "
-                     f"{phase_lower}s): " + ", ".join(range_bits))
-    if recent_bits:
-        lines.append(f"Last 10 {phase_lower}s, one week later: "
-                     + "; ".join(recent_bits) + " — small sample.")
-    lines.append("")
-
-    # ── 4. Rest of the playbook + honesty caveat ─────────────────────
-    if len(pb) > 1:
-        lines.append("<b>Also screened:</b>")
-        for i, c in enumerate(pb[1:], 2):
-            tag = ("notable"
-                   if _is_notable(c["edge"], c["horizon"], c["significant"])
-                   else "noise-level")
-            ev_str, _ = _ev_line(c, full=False)
-            lines.append(
-                f"{i}. {c['direction']} {_esc(c['asset'])}, {c['horizon']}: "
-                f"{ev_str} (n={c['n']}) [{tag}]"
-            )
-    scanned = stats.get("playbook_scanned", 0)
-    if scanned:
-        expected_fp = max(1, round(scanned * 0.05))
-        lines.append(
-            f"({scanned} asset×timeframe combos screened; chance alone makes "
-            f"~{expected_fp} look notable. Watchlist, not proof.)"
-        )
-    lines.append("")
-
-    # ── 5. Risk map ──────────────────────────────────────────────────
-    risk_lines = []
-    for key in ("sp500", "btc"):
-        a = stats["assets"].get(key)
-        if not a:
-            continue
+            recent_bits.append(f"{_esc(a['name'])} up {r['up']}/{r['k']}")
         p = a.get("path_2w")
         f2 = a["forward"].get("2 weeks")
         if p:
-            extreme = ""
+            worst = ""
             if f2 and f2.get("worst") is not None:
-                extreme = f" (worst ever {f2['worst']:+.1f}%, {f2['worst_date']})"
-            risk_lines.append(f"{_esc(a['name'])} avg high {p['avg_best']:+.1f}% / "
-                              f"avg low {p['avg_worst']:+.1f}%{extreme}")
-    if risk_lines:
-        lines.append("<b>Risk map, 2 weeks out:</b> " + ". ".join(risk_lines) + ".")
-        lines.append("")
-
-    # ── 6. Unusual movers only (>=15% deviation from normal) ─────────
-    unusual = [(n, m, r) for n, m, r in stats["movers"]
-               if r >= 1.15 or r <= 0.85][:3]
+                worst = f" (worst ever {f2['worst']:+.1f}%, {f2['worst_date']})"
+            risk_bits.append(f"{_esc(a['name'])} {p['avg_best']:+.1f}% / "
+                             f"{p['avg_worst']:+.1f}%{worst}")
+    if range_bits:
+        expect.append("• <b>Typical week after:</b> " + " · ".join(range_bits))
+    if recent_bits:
+        expect.append(f"• <b>Last 10 {phase_lower}s</b> (1 wk later): "
+                      + " · ".join(recent_bits) + " — small sample")
+    if risk_bits:
+        expect.append("• <b>2-week risk</b> (avg high/low): " + " · ".join(risk_bits))
+    unusual = [(n, m, r) for n, m, r in stats["movers"] if r >= 1.15 or r <= 0.85][:2]
     if unusual:
-        bits = ", ".join(f"{_esc(n)} {r}x its normal day" for n, m, r in unusual)
-        lines.append(f"Unusual movers on {phase_lower} days: {bits}.")
-        lines.append("")
+        expect.append("• <b>Unusual:</b> "
+                      + " · ".join(f"{_esc(n)} {r}x its normal day" for n, m, r in unusual))
+    if expect:
+        out.append("\U0001F4CA <b>What to expect</b>")
+        out.extend(expect)
+        out.append("")
 
-    # ── 7. Macro confluence + astro note ─────────────────────────────
+    # ── 🌙 Cycle trades: hold phase-to-phase ──────────────────────────
+    cycle_lines = []
+    for key in ("sp500", "btc"):
+        a = stats["assets"].get(key)
+        cyc = (a or {}).get("cycle")
+        if not cyc:
+            continue
+        for w in (cyc["half"], cyc["full"]):
+            if w["count"] < 30:
+                continue
+            notable = _is_notable(w, w["label"], w["significant"])
+            tagword = "beats chance" if notable else "likely chance"
+            cycle_lines.append(
+                f"• <b>{_esc(a['name'])}</b>, hold {w['label']}: "
+                f"{w['avg_return']:+.2f}% avg vs {w['baseline_avg']:+.2f}% typical "
+                f"({w['pct_positive']:.0f}% up) — {tagword} · "
+                f"avg ride {w['avg_runup']:+.1f}% / drawdown {w['avg_drawdown']:+.1f}%"
+            )
+    if cycle_lines:
+        nxt = market_data.get_next_primary_events(dt_utc)
+        nxt_txt = " → ".join(f"{name} {d.strftime('%b')} {d.day}" for name, d in nxt)
+        out.append(f"\U0001F319 <b>Cycle trades</b> — holding to the next lunar "
+                   f"event ({nxt_txt})")
+        out.extend(cycle_lines)
+        out.append("")
+
+    # ── 🧪 Also screened ──────────────────────────────────────────────
+    if len(pb) > 1:
+        out.append("\U0001F9EA <b>Also screened</b> (entries/exits = daily closes)")
+        for c in pb[1:]:
+            notable = _is_notable(c["edge"], c["horizon"], c["significant"])
+            tagword = "beats chance" if notable else "likely chance"
+            out.append(
+                f"• {c['direction']} {_esc(c['asset'])} "
+                f"[{_window_text(c['horizon'])}]: {c['avg']:+.2f}% avg vs "
+                f"{c['baseline']:+.2f}% typical — {tagword} (n={c['n']})"
+            )
+        dirs_by_asset = {}
+        for c in pb:
+            dirs_by_asset.setdefault(c["asset"], set()).add(c["direction"])
+        if any(len(d) > 1 for d in dirs_by_asset.values()):
+            out.append("(Opposite directions on one asset = different windows, "
+                       "not a contradiction.)")
+        scanned = stats.get("playbook_scanned", 0)
+        if scanned:
+            out.append(f"({scanned} combos screened — luck alone makes "
+                       f"~{max(1, round(scanned * 0.05))} look good.)")
+        out.append("")
+
+    # ── ⚠️ Macro + astro ──────────────────────────────────────────────
     confluence = market_data.get_macro_confluence(dt_utc, days=2)
     if confluence:
-        lines.append("<b>Macro:</b> " + "; ".join(confluence)
-                     + " — event volatility will dominate any lunar pattern.")
+        out.append("⚠️ <b>Macro:</b> " + "; ".join(confluence)
+                   + " — event vol will dominate any lunar pattern.")
     retro_active, retro_end = market_data.check_mercury_retrograde(dt_utc)
     eclipse_active = market_data.check_eclipse_season(dt_utc)
     astro = []
@@ -429,27 +497,23 @@ def generate_post(event):
     if eclipse_active:
         astro.append("eclipse season active")
     if astro:
-        lines.append("Note: " + "; ".join(astro) + ".")
+        out.append("\U0001FA90 " + " · ".join(astro) + ".")
     if confluence or astro:
-        lines.append("")
+        out.append("")
 
-    # ── 8. Upcoming (single line) ────────────────────────────────────
+    # ── 📅 Upcoming ───────────────────────────────────────────────────
     upcoming = market_data.get_upcoming_events(dt_utc, phase, window_days=30)[:4]
     if upcoming:
-        lines.append("Upcoming: " + " · ".join(d for _, d in upcoming))
-        lines.append("")
+        out.append("\U0001F4C5 <b>Upcoming:</b> " + " · ".join(d for _, d in upcoming))
+        out.append("")
 
-    # ── 9. Disclaimer ────────────────────────────────────────────────
-    lines.append(
-        "<i>Educational content only. Not financial advice. Historical patterns, "
-        "not predictions — 'noise' means noise. Trade at your own risk.</i>"
+    # ── Disclaimer ────────────────────────────────────────────────────
+    out.append(
+        "<i>Educational only. Not financial advice. 'Likely chance' means exactly "
+        "that — most lunar patterns are luck. Trade at your own risk.</i>"
     )
-    lines.append("@moonandmarkets")
-
-    message = "\n".join(lines)
-    while "\n\n\n" in message:
-        message = message.replace("\n\n\n", "\n\n")
-    message = message.strip()
+    out.append("@moonandmarkets")
+    lines = out
 
     # Expose the top pattern for scoreboard logging (set only on success).
     global LAST_PATTERN
@@ -462,6 +526,10 @@ def generate_post(event):
                         "horizon": c["horizon"]}
 
     # Never hand Telegram a message it will reject (4096-char limit).
+    message = "\n".join(lines)
+    while "\n\n\n" in message:
+        message = message.replace("\n\n\n", "\n\n")
+    message = message.strip()
     if len(message) >= 4096:
         print(f"  ERROR: Generated message is {len(message)} chars (limit 4096). "
               f"Refusing to post malformed content.")
