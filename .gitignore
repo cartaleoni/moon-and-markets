@@ -1,2 +1,10 @@
-# Environment variables (contains secrets)
 .env
+__pycache__/
+*.pyc
+market_data_cache.json
+scanner_cache.json
+posted_events.json
+pattern_log.json
+.env.save
+.env.*
+*.save
